@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-15-intel]   # Apple chip, Intel
+        os: [macos-latest, macos-15-intel]   # Apple chip, Intel
     runs-on: ${{ matrix.os }}
     timeout-minutes: 75
     steps:
@@ -43,7 +43,7 @@ jobs:
           afconvert -f WAVE -d LEI16@16000 speech.aiff speech.wav
           cd "Nolan's Transcribing App"
           set +e
-          bash "Start Mac.command" --selftest --simulate ../speech.wav 2>&1 | tee ../selftest2.txt
+          bash "Start Mac.command" --selftest --simulate "$GITHUB_WORKSPACE/speech.wav" 2>&1 | tee ../selftest2.txt
           set -e
           grep -E '实际推理|转写|inference|\[失败\]|\[通过\]' ../selftest2.txt | tail -20
           if grep -E '^\[失败\]' ../selftest2.txt | grep -vE '麦克风|电脑声音'; then echo "UNEXPECTED FAILURE"; exit 1; fi
@@ -53,7 +53,8 @@ jobs:
           sys.path.insert(0, ".")
           from lecture_app.transcriber import Transcriber
           t = Transcriber("small", device="auto")
-          segs = t.transcribe_file("../../speech.wav", beam_size=3)
+          import os
+          segs = t.transcribe_file(os.path.join(os.environ["GITHUB_WORKSPACE"], "speech.wav"), beam_size=3)
           text = " ".join(s.text for s in segs)
           print("device:", t.device, "| text:", text)
           assert "gradient" in text.lower(), text
