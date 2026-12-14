@@ -1,0 +1,97 @@
+# Tests the published release on real Macs, the way a friend would use it.
+name: Mac test
+on:
+  push:
+    paths: [".github/workflows/mac-test.yml"]
+  workflow_dispatch:
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]   # Apple chip, Intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - name: Download the share package from the latest release
+        run: |
+          uname -m; sw_vers
+          url=$(curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/latest.json" \
+                | python3 -c 'import json,sys; print(json.load(sys.stdin)["payload"]["share"]["url"])')
+          curl -fL -o share.zip "$url"
+          unzip -q share.zip
+          ls -la "Nolan's Transcribing App"
+
+      - name: First launch (installs Python + components) and self-test
+        run: |
+          cd "Nolan's Transcribing App"
+          set +e
+          bash "Start Mac.command" --selftest 2>&1 | tee ../selftest1.txt
+          echo "launcher exit: ${PIPESTATUS[0]}"
+          set -e
+          # CI Macs have no microphone / BlackHole: those two may fail, nothing else may.
+          if grep -E '^\[失败\]' ../selftest1.txt | grep -vE '麦克风|电脑声音'; then echo "UNEXPECTED FAILURE"; exit 1; fi
+          for c in 语音识别引擎 推理后端 人声检测 音频解码 重采样 界面 区分说话人 实时翻译; do
+            grep -q "^\[通过\] $c" ../selftest1.txt || { echo "missing pass: $c"; exit 1; }
+          done
+
+      - name: Real transcription of spoken English (small model, CPU)
+        run: |
+          PY=$(ls -d "$HOME/Library/Application Support/LectureTranscriber"/*/env-*/bin/python | head -1)
+          "$PY" -c "from faster_whisper import download_model; print(download_model('small'))"
+          say -o speech.aiff "Hello everyone. Today we are going to talk about gradient descent and support vector machines."
+          afconvert -f WAVE -d LEI16@16000 speech.aiff speech.wav
+          cd "Nolan's Transcribing App"
+          set +e
+          bash "Start Mac.command" --selftest --simulate ../speech.wav 2>&1 | tee ../selftest2.txt
+          set -e
+          grep -E '实际推理|转写|inference|\[失败\]|\[通过\]' ../selftest2.txt | tail -20
+          if grep -E '^\[失败\]' ../selftest2.txt | grep -vE '麦克风|电脑声音'; then echo "UNEXPECTED FAILURE"; exit 1; fi
+          cd app
+          "$PY" - <<'PY'
+          import sys
+          sys.path.insert(0, ".")
+          from lecture_app.transcriber import Transcriber
+          t = Transcriber("small", device="auto")
+          segs = t.transcribe_file("../../speech.wav", beam_size=3)
+          text = " ".join(s.text for s in segs)
+          print("device:", t.device, "| text:", text)
+          assert "gradient" in text.lower(), text
+          PY
+
+      - name: Auto-update on Mac (download a real code update, load it, roll back)
+        run: |
+          PY=$(ls -d "$HOME/Library/Application Support/LectureTranscriber"/*/env-*/bin/python | head -1)
+          cd "Nolan's Transcribing App/app"
+          "$PY" - <<'PY'
+          import json, shutil, sys, urllib.request, zipfile
+          sys.path.insert(0, ".")
+          from lecture_app import updater
+          rt = updater.bundled_runtime()
+          print("bundled runtime:", rt, "| data root:", updater.data_root())
+          raw = urllib.request.urlopen(updater.manifest_url(), timeout=30).read()
+          assert updater.parse_manifest(raw, runtime=rt, current=rt["version"]) is None, "same version must not update"
+          u = updater.parse_manifest(raw, runtime=rt, current="0.0.1")
+          print("offered:", u.kind, u.version, u.size)
+          assert u.kind == "code"
+          zp = updater.download(u, updater.data_root() / "downloads" / "code.zip")
+          # install it as a pretend newer version so the loader has to pick it
+          with zipfile.ZipFile(zp) as z, zipfile.ZipFile(zp.with_name("newer.zip"), "w") as out:
+              for i in z.infolist():
+                  data = z.read(i)
+                  if i.filename == "lecture_app/__init__.py":
+                      data = data.replace(rt["version"].encode(), b"9.9.9")
+                  out.writestr(i, data)
+          target = updater.install_code(zp.with_name("newer.zip"), "9.9.9", rt["runtime"])
+          print("installed to", target)
+          PY
+          cd ..
+          bash "Start Mac.command" --selftest 2>&1 | tee ../selftest3.txt
+          grep -q "版本 9.9.9（更新下载的代码）" ../selftest3.txt || { echo "code update was not loaded"; exit 1; }
+          if grep -E '^\[失败\]' ../selftest3.txt | grep -vE '麦克风|电脑声音'; then echo "UNEXPECTED FAILURE with update"; exit 1; fi
+          # broken update: must roll back to the bundled code after two failed starts
+          echo "raise SystemExit('broken on purpose')" >> "$HOME/Library/Application Support/LectureTranscriber/app_code/9.9.9/lecture_app/ui.py"
+          for i in 1 2; do bash "Start Mac.command" --selftest > /dev/null 2>&1 || true; done
+          bash "Start Mac.command" --selftest 2>&1 | tee ../selftest4.txt
+          grep -q "（程序自带的代码）" ../selftest4.txt || { echo "no rollback"; exit 1; }
+          echo "rollback OK"
